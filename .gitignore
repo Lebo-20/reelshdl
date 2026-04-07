@@ -1,0 +1,7 @@
+.env
+*.session
+__pycache__/
+*.mp4
+*.m3u8
+*.json
+/tmp/

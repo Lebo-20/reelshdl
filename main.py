@@ -13,7 +13,7 @@ load_dotenv()
 from api import (
     get_drama_detail, get_all_episodes, get_latest_dramas,
     get_latest_idramas, get_idrama_detail, get_idrama_all_episodes,
-    search_dramas
+    search_dramas, get_trending_dramas, get_popular_dramas, get_latest_list
 )
 from downloader import download_all_episodes
 from merge import merge_episodes
@@ -25,6 +25,7 @@ API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 AUTO_CHANNEL = int(os.environ.get("AUTO_CHANNEL", ADMIN_ID)) # Default post to admin
+BACKUP_CHANNEL = int(os.environ.get("BACKUP_CHANNEL", 0)) # New backup channel
 PROCESSED_FILE = "processed.json"
 
 # Initialize state
@@ -107,6 +108,13 @@ async def panel_callback(event):
         elif data == b"status":
             await event.answer(f"Status: {'Running' if BotState.is_auto_running else 'Stopped'}")
             await event.edit("🎛 **Dramabox Control Panel**", buttons=get_panel_buttons())
+        elif data.startswith(b"search_"):
+            parts = data.decode().split("_")
+            if len(parts) >= 3:
+                page = int(parts[1])
+                keyword = "_".join(parts[2:])
+                await show_search_results(event, keyword, page=page)
+            return
     except Exception as e:
         if "message is not modified" in str(e).lower() or "Message string and reply markup" in str(e):
             pass # Ignore if button is already in that state
@@ -122,28 +130,88 @@ async def on_search(event):
     if event.chat_id != ADMIN_ID:
         return
         
-    keyword = event.pattern_match.group(1).strip()
-    status_msg = await event.reply(f"🔍 Mencari `{keyword}`...")
+    query = event.pattern_match.group(1).strip()
     
-    results = await search_dramas(keyword, pages=1) # Fetch top 20
+    # Check if input is a bookId (numeric or alphanumeric length > 20)
+    if query.isdigit() or (len(query) >= 20 and query.isalnum()):
+        status_msg = await event.reply(f"🔍 Mengecek ID `{query}`...")
+        detail = await get_drama_detail(query)
+        if detail:
+            title = detail.get("title") or detail.get("bookName") or detail.get("name") or "Unknown"
+            book_id = str(detail.get("bookId") or detail.get("id") or detail.get("bookid", query))
+            msg = f"✅ **ID Cocok!**\n🎬 **{title}**\n🆔 `{book_id}`\n\nGunakan `/download {book_id}` untuk mengunduh."
+            await status_msg.edit(msg)
+            return
+        else:
+            await status_msg.delete()
+
+    # Regular search - but clean it up first
+    cleaned_query = query.replace(",", " ").replace(".", " ").replace("!", "").replace("?", "")
+    # Use first few words if it's very long
+    keywords = cleaned_query.split()
+    if len(keywords) > 4:
+        cleaned_query = " ".join(keywords[:3])
+
+    await show_search_results(event, cleaned_query, orig_query=query, page=1)
+
+async def show_search_results(event, keyword, orig_query=None, page=1):
+    status_text = f"🔍 Mencari `{keyword}` (Halaman {page})..."
+    
+    # Fetch results
+    results = await search_dramas(keyword, pages=page)
     
     if not results:
-        await status_msg.edit(f"❌ Tidak ditemukan hasil untuk `{keyword}`.")
+        msg = f"❌ Tidak ditemukan hasil untuk `{keyword}` di halaman {page}."
+        if orig_query and keyword != orig_query:
+            msg += f"\n\n(Pencarian disederhanakan dari: `{orig_query}`)"
+        
+        # If it was a reply to callback, edit; else reply
+        if hasattr(event, 'answer'):
+            await event.edit(msg)
+        else:
+            await event.reply(msg)
         return
         
-    text = f"**Hasil Pencarian untuk:** `{keyword}`\n\n"
+    text = f"**Hasil Pencarian untuk:** `{keyword}`\n📄 Halaman: **{page}**\n\n"
     for idx, d in enumerate(results[:15], 1):
         book_id = str(d.get("bookId") or d.get("id") or d.get("bookid", ""))
         title = d.get("title") or d.get("bookName") or d.get("name") or "Unknown"
         status = "✅" if book_id in processed_ids else "☑️"
         text += f"{idx}. {status} **{title}**\n   └ ID: `{book_id}`\n"
         
-    text += "\nKeterangan: ✅ Sudah di-download | ☑️ Belum\n"
+    text += "\nKeterangan: ✅ Downloaded | ☑️ Belum"
     text += "\nGunakan `/download <ID>` untuk mengunduh."
     
-    await status_msg.edit(text)
+    # Pagination buttons
+    buttons = []
+    nav_row = []
+    
+    if page > 1:
+        nav_row.append(Button.inline("⬅️ Prev", f"search_{page-1}_{keyword}".encode()))
+    
+    nav_row.append(Button.inline(f"📍 {page}", b"ignore"))
+    
+    # Show 'Next' if we have enough results (assuming 20 results means there's a next page)
+    if len(results) >= 10:
+        nav_row.append(Button.inline("Next ➡️", f"search_{page+1}_{keyword}".encode()))
+        
+    if nav_row:
+        buttons.append(nav_row)
+        
+    # Quick page jumps (1 2 3 4)
+    jumps = []
+    for p in range(1, 5):
+        if p != page:
+            jumps.append(Button.inline(str(p), f"search_{p}_{keyword}".encode()))
+    if jumps:
+        buttons.append(jumps)
+        
+    if hasattr(event, 'edit'):
+        await event.edit(text, buttons=buttons if buttons else None)
+    else:
+        await event.reply(text, buttons=buttons if buttons else None)
 
-@client.on(events.NewMessage(pattern=r'/download (\d+)'))
+@client.on(events.NewMessage(pattern=r'/download (\w+)'))
 async def on_download(event):
     chat_id = event.chat_id
     
@@ -219,12 +287,21 @@ async def process_drama_full(book_id, chat_id, status_msg=None, source="microdra
             if status_msg: await status_msg.edit("❌ Merge Gagal.")
             return False
 
-        # 5. Upload
+        # 5. Upload to main channel
         upload_success = await upload_drama(
             client, chat_id, 
             title, description, 
             poster, output_video_path
         )
+        
+        # 6. Upload to backup channel (Optional)
+        if BACKUP_CHANNEL != 0:
+            logger.info(f"📤 Uploading backup for {title} to {BACKUP_CHANNEL}...")
+            await upload_drama(
+                client, BACKUP_CHANNEL, 
+                title, description, 
+                poster, output_video_path
+            )
         
         if upload_success:
             if status_msg: await status_msg.delete()
@@ -259,39 +336,49 @@ async def auto_mode_loop():
             interval = 5 if is_initial_run else 15 # Check every 15 mins after first run
             logger.info(f"🔍 Scanning for new dramas (Next scan in {interval}m)...")
             
-            # --- SOURCE 1: MicroDrama ---
-            logger.info("🔍 Scanning Source 1 (MicroDrama)...")
-             # Fetch many pages to go backwards (terbaru ke belakang)
-            scan_pages = 50 if is_initial_run else 3
-            api1_dramas = await get_latest_dramas(pages=scan_pages) or []
-            api1_new = []
-            for d in reversed(api1_dramas): # Process oldest first
+            # --- SOURCE 1: Trending ---
+            logger.info("🔍 Scanning Source: TRENDING...")
+            api_trending = await get_trending_dramas() or []
+            new_trending = []
+            for d in reversed(api_trending):
                 book_id = str(d.get("bookId") or d.get("id") or d.get("bookid", ""))
                 if book_id and book_id not in processed_ids:
-                    if d not in api1_new:
-                        api1_new.append(d)
+                    if d not in new_trending:
+                        new_trending.append(d)
             
-            # --- SOURCE 2: iDrama ---
-            logger.info("🔍 Scanning Source 2 (iDrama)...")
-            api2_dramas = await get_latest_idramas() or []
-            api2_new = []
-            for d in reversed(api2_dramas):
+            # --- SOURCE 2: Populer ---
+            logger.info("🔍 Scanning Source: POPULER...")
+            api_popular = await get_popular_dramas() or []
+            new_popular = []
+            for d in reversed(api_popular):
                 book_id = str(d.get("bookId") or d.get("id") or d.get("bookid", ""))
                 if book_id and book_id not in processed_ids:
-                    if d not in api2_new:
-                        api2_new.append(d)
+                    if d not in new_popular:
+                        new_popular.append(d)
+
+            # --- SOURCE 3: Terbaru ---
+            logger.info("🔍 Scanning Source: TERBARU...")
+            api_latest = await get_latest_list() or []
+            new_latest = []
+            for d in reversed(api_latest):
+                book_id = str(d.get("bookId") or d.get("id") or d.get("bookid", ""))
+                if book_id and book_id not in processed_ids:
+                    if d not in new_latest:
+                        new_latest.append(d)
             
-            # --- SYSTEM INTERLEAVED (Seling-Seling) ---
-            # Menggabungkan hasil dengan urutan selang-seling: S1, S2, S1, S2...
+            # --- SYSTEM INTERLEAVED (Interleaving 3 sources) ---
             queue = [] # List of (drama_obj, source_name)
-            i, j = 0, 0
-            while i < len(api1_new) or j < len(api2_new):
-                if i < len(api1_new):
-                    queue.append((api1_new[i], "microdrama"))
+            i, j, k = 0, 0, 0
+            while i < len(new_trending) or j < len(new_popular) or k < len(new_latest):
+                if i < len(new_trending):
+                    queue.append((new_trending[i], "trending"))
                     i += 1
-                if j < len(api2_new):
-                    queue.append((api2_new[j], "idrama"))
+                if j < len(new_popular):
+                    queue.append((new_popular[j], "popular"))
                     j += 1
+                if k < len(new_latest):
+                    queue.append((new_latest[k], "latest"))
+                    k += 1
             
             # --- FALLBACK: Popular Search (Jika keduanya kosong) ---
             if not queue and not is_initial_run:

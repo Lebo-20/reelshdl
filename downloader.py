@@ -6,8 +6,33 @@ import logging
 logger = logging.getLogger(__name__)
 
 async def download_file(client: httpx.AsyncClient, url: str, path: str, progress_callback=None):
-    """Downloads a single file with potential progress tracking."""
+    """Downloads a single file or stream using ffmpeg if it's an m3u8."""
     try:
+        # Check if it's m3u8
+        if ".m3u8" in url.split('?')[0]:
+            import subprocess
+            logger.info(f"Downloading stream: {url}")
+            # Use ffmpeg for HLS
+            cmd = [
+                "ffmpeg", "-y", 
+                "-i", url, 
+                "-c", "copy", 
+                "-bsf:a", "aac_adtstoasc", 
+                path
+            ]
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE
+            )
+            stdout, stderr = await process.communicate()
+            if process.returncode == 0:
+                return True
+            else:
+                logger.error(f"FFmpeg failed: {stderr.decode()}")
+                return False
+        
+        # Regular direct download
         async with client.stream("GET", url) as response:
             response.raise_for_status()
             
@@ -25,7 +50,7 @@ async def download_file(client: httpx.AsyncClient, url: str, path: str, progress
         logger.error(f"Failed to download {url}: {e}")
         return False
 
-async def download_all_episodes(episodes, download_dir: str, semaphore_count: int = 5):
+async def download_all_episodes(episodes, download_dir: str, semaphore_count: int = 3):
     """
     Downloads all episodes concurrently.
     episodes: list of dicts with 'episodeNum' and 'playUrl' (or similar based on API)
@@ -43,25 +68,42 @@ async def download_all_episodes(episodes, download_dir: str, semaphore_count: in
             filepath = os.path.join(download_dir, filename)
             
             url = None
+            # Check 'videos' field
             videos = ep.get('videos', [])
             if isinstance(videos, list) and videos:
-                # Prefer highest quality, or just the first in the list 
-                # (API seems to sort them descending by quality usually)
                 url = videos[0].get('url')
                 for video in videos:
-                    if video.get('quality') in ['1080P', '720P']:
+                    if video.get('quality') in ['1080P', '720P', '1080p', '720p']:
                         url = video.get('url')
                         break
+            
+            # Check 'streams' field if url is still None
+            if not url:
+                streams = ep.get('streams', [])
+                if isinstance(streams, list) and streams:
+                    url = streams[0].get('url')
+                    for stream in streams:
+                        if stream.get('quality') in ['1080P', '720P', '1080p', '720p']:
+                            url = stream.get('url')
+                            break
+
+            # Fallback if both are empty but other fields exist
+            if not url:
+                url = ep.get('playUrl') or ep.get('url')
 
             if not url:
-                logger.error(f"No URL found for episode {ep_num}")
-                return False
+                logger.error(f"No URL found for episode {ep_num}. Ep data: {ep}")
+                return True # Treating missing URL as skip, not failure
                 
             async with httpx.AsyncClient(timeout=60) as client:
                 success = await download_file(client, url, filepath)
                 if success:
                     logger.info(f"Downloaded {filename}")
-                return success
+                else:
+                    logger.error(f"Failed to download episode {ep_num}")
+                return True # Allow other episodes even if one fails
 
     results = await asyncio.gather(*(limited_download(ep) for ep in episodes))
-    return all(results)
+    # Check if we at least have some files
+    files = [f for f in os.listdir(download_dir) if f.endswith(".mp4")]
+    return len(files) > 0
