@@ -5,50 +5,66 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-async def download_file(client: httpx.AsyncClient, url: str, path: str, progress_callback=None):
-    """Downloads a single file or stream using ffmpeg if it's an m3u8."""
-    try:
-        # Check if it's m3u8
-        if ".m3u8" in url.split('?')[0]:
-            import subprocess
-            logger.info(f"Downloading stream: {url}")
-            # Use ffmpeg for HLS
-            cmd = [
-                "ffmpeg", "-y", 
-                "-i", url, 
-                "-c", "copy", 
-                "-bsf:a", "aac_adtstoasc", 
-                path
-            ]
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
-            )
-            stdout, stderr = await process.communicate()
-            if process.returncode == 0:
+async def download_file(url: str, path: str, progress_callback=None):
+    """Downloads a single file or stream using ffmpeg if it's an m3u8, with retries."""
+    for attempt in range(3):
+        timeout = 60 + (attempt * 120) # Increase timeout: 60s, 180s, 300s
+        try:
+            # Check if it's m3u8
+            if ".m3u8" in url.split('?')[0]:
+                import subprocess
+                logger.info(f"Downloading stream (Attempt {attempt+1}, Timeout {timeout}s): {url}")
+                # Use ffmpeg for HLS
+                # FFmpeg handles its own retries for sockets usually, but we can wrap it
+                cmd = [
+                    "ffmpeg", "-y", 
+                    "-timeout", str(timeout * 1000000), # microseconds
+                    "-i", url, 
+                    "-c", "copy", 
+                    "-bsf:a", "aac_adtstoasc", 
+                    path
+                ]
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE
+                )
+                try:
+                    # Allow extra time for communication
+                    stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout + 30)
+                except asyncio.TimeoutError:
+                    try: process.kill()
+                    except: pass
+                    raise Exception("FFmpeg process timed out")
+
+                if process.returncode == 0:
+                    return True
+                else:
+                    logger.warning(f"FFmpeg attempt {attempt+1} failed: {stderr.decode()}")
+                    continue # Retry
+            
+            # Regular direct download
+            async with httpx.AsyncClient(timeout=timeout) as http_client:
+                async with http_client.stream("GET", url) as response:
+                    response.raise_for_status()
+                    
+                    total_size = int(response.headers.get("Content-Length", 0))
+                    download_size = 0
+                    
+                    with open(path, "wb") as f:
+                        async for chunk in response.aiter_bytes():
+                            f.write(chunk)
+                            download_size += len(chunk)
+                            if progress_callback:
+                                await progress_callback(download_size, total_size)
                 return True
+        except Exception as e:
+            logger.error(f"Attempt {attempt+1} failed for {url}: {e}")
+            if attempt < 2:
+                await asyncio.sleep(5)
             else:
-                logger.error(f"FFmpeg failed: {stderr.decode()}")
                 return False
-        
-        # Regular direct download
-        async with client.stream("GET", url) as response:
-            response.raise_for_status()
-            
-            total_size = int(response.headers.get("Content-Length", 0))
-            download_size = 0
-            
-            with open(path, "wb") as f:
-                async for chunk in response.aiter_bytes():
-                    f.write(chunk)
-                    download_size += len(chunk)
-                    if progress_callback:
-                        await progress_callback(download_size, total_size)
-        return True
-    except Exception as e:
-        logger.error(f"Failed to download {url}: {e}")
-        return False
+    return False
 
 async def download_all_episodes(episodes, download_dir: str, semaphore_count: int = 3):
     """
@@ -95,13 +111,12 @@ async def download_all_episodes(episodes, download_dir: str, semaphore_count: in
                 logger.error(f"No URL found for episode {ep_num}. Ep data: {ep}")
                 return True # Treating missing URL as skip, not failure
                 
-            async with httpx.AsyncClient(timeout=60) as client:
-                success = await download_file(client, url, filepath)
-                if success:
-                    logger.info(f"Downloaded {filename}")
-                else:
-                    logger.error(f"Failed to download episode {ep_num}")
-                return True # Allow other episodes even if one fails
+            success = await download_file(url, filepath)
+            if success:
+                logger.info(f"Downloaded {filename}")
+            else:
+                logger.error(f"Failed to download episode {ep_num}")
+            return True # Allow other episodes even if one fails
 
     results = await asyncio.gather(*(limited_download(ep) for ep in episodes))
     # Check if we at least have some files

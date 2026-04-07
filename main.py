@@ -32,8 +32,10 @@ PROCESSED_FILE = "processed.json"
 def load_processed():
     if os.path.exists(PROCESSED_FILE):
         import json
-        with open(PROCESSED_FILE, "r") as f:
-            return set(json.load(f))
+        try:
+            with open(PROCESSED_FILE, "r") as f:
+                return set(json.load(f))
+        except: return set()
     return set()
 
 def save_processed(data):
@@ -42,6 +44,9 @@ def save_processed(data):
         json.dump(list(data), f)
 
 processed_ids = load_processed()
+
+# Global set to avoid processing same titles in one session
+processed_titles = set()
 
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -380,6 +385,9 @@ async def auto_mode_loop():
                     queue.append((new_latest[k], "latest"))
                     k += 1
             
+            # Shuffle the queue to process in random order as requested
+            random.shuffle(queue)
+            
             # --- FALLBACK: Popular Search (Jika keduanya kosong) ---
             if not queue and not is_initial_run:
                 logger.info("ℹ️ Both APIs up to date. Fetching Popular Search fallback...")
@@ -399,43 +407,48 @@ async def auto_mode_loop():
                     break
                     
                 book_id = str(drama.get("bookId") or drama.get("id") or drama.get("bookid", ""))
+                title = drama.get("title") or drama.get("bookName") or drama.get("name") or "Unknown"
+                
                 if not book_id:
                     continue
                     
-                if book_id not in processed_ids:
-                    # Segera tandai sebagai diproses
-                    processed_ids.add(book_id)
-                    save_processed(processed_ids)
+                # Skip if ID or Title already processed
+                if book_id in processed_ids or title in processed_titles:
+                    continue
+
+                # Mark as processed immediately
+                processed_ids.add(book_id)
+                processed_titles.add(title)
+                save_processed(processed_ids)
+                
+                new_found += 1
+                logger.info(f"✨ [{source.upper()}] Picked Randomly: {title} ({book_id}). Starting process...")
                     
-                    new_found += 1
-                    title = drama.get("title") or drama.get("bookName") or drama.get("name") or "Unknown"
-                    logger.info(f"✨ [{source.upper()}] New drama: {title} ({book_id}). Starting process...")
-                    
-                    # Notify admin
+                # Notify admin
+                try:
+                    await client.send_message(ADMIN_ID, f"🆕 **Auto-System Mendeteksi Drama Baru!**\n🎬 `[{source.upper()}] {title}`\n🆔 `{book_id}`\n⏳ Memproses download & merge...")
+                except: pass
+                
+                BotState.is_processing = True
+                # Process to target channel
+                success = await process_drama_full(book_id, AUTO_CHANNEL, source=source)
+                BotState.is_processing = False
+                
+                if success:
+                    logger.info(f"✅ Finished {title}")
                     try:
-                        await client.send_message(ADMIN_ID, f"🆕 **Auto-System Mendeteksi Drama Baru!**\n🎬 `[{source.upper()}] {title}`\n🆔 `{book_id}`\n⏳ Memproses download & merge...")
+                        await client.send_message(ADMIN_ID, f"✅ Sukses Auto-Post: **{title}** ke channel.")
                     except: pass
-                    
-                    BotState.is_processing = True
-                    # Process to target channel
-                    success = await process_drama_full(book_id, AUTO_CHANNEL, source=source)
-                    BotState.is_processing = False
-                    
-                    if success:
-                        logger.info(f"✅ Finished {title}")
-                        try:
-                            await client.send_message(ADMIN_ID, f"✅ Sukses Auto-Post: **{title}** ke channel.")
-                        except: pass
-                    else:
-                        logger.error(f"❌ Failed to process {title}")
-                        BotState.is_auto_running = False
-                        try:
-                            await client.send_message(ADMIN_ID, f"🚨 **ERROR**: Proses `{title}` gagal!\n🛑 **Auto-mode OTOMATIS BERHENTI**.\nCek /panel untuk menghidupkan kembali.")
-                        except: pass
-                        break
-                    
-                    # Prevent hitting API/Telegram rate limits too hard
-                    await asyncio.sleep(10)
+                else:
+                    logger.error(f"❌ Failed to process {title}")
+                    BotState.is_auto_running = False
+                    try:
+                        await client.send_message(ADMIN_ID, f"🚨 **ERROR**: Proses `{title}` gagal!\n🛑 **Auto-mode OTOMATIS BERHENTI**.\nCek /panel untuk menghidupkan kembali.")
+                    except: pass
+                    break
+                
+                # Prevent hitting API/Telegram rate limits too hard
+                await asyncio.sleep(10)
             
             if new_found == 0:
                 logger.info("😴 No new dramas found in this scan.")
