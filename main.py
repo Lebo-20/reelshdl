@@ -216,6 +216,43 @@ async def show_search_results(event, keyword, orig_query=None, page=1):
     else:
         await event.reply(text, buttons=buttons if buttons else None)
 
+@client.on(events.NewMessage(pattern=r'/details (\w+)'))
+async def on_details(event):
+    if event.chat_id != ADMIN_ID:
+        return
+        
+    book_id = event.pattern_match.group(1)
+    status_msg = await event.reply(f"🔍 Mengambil detail untuk `{book_id}`...")
+    
+    # 1. Fetch detail
+    detail = await get_drama_detail(book_id)
+    if not detail:
+        await status_msg.edit(f"❌ Gagal mendapatkan detail untuk `{book_id}`.")
+        return
+        
+    # 2. Fetch episodes for count
+    episodes = await get_all_episodes(book_id)
+    
+    title = detail.get("title") or detail.get("bookName") or detail.get("name") or detail.get("desc") or "Unknown Title"
+    description = detail.get("intro") or detail.get("introduction") or detail.get("description") or "No description available."
+    poster = detail.get("cover") or detail.get("coverWap") or detail.get("poster") or ""
+    views = detail.get("views") or "N/A"
+    ep_count = len(episodes) if episodes else "Unknown"
+    
+    text = f"🎬 **DETAIL DRAMA**\n\n"
+    text += f"📌 **Judul:** {title}\n"
+    text += f"🆔 **ID:** `{book_id}`\n"
+    text += f"📽 **Total Episode:** {ep_count}\n"
+    text += f"👁 **Views:** {views}\n\n"
+    text += f"📝 **Sinopsis:**\n{description[:800]}...\n\n"
+    text += f"Gunakan `/download {book_id}` untuk mengunduh."
+    
+    if poster and poster.startswith('http'):
+        await event.reply(text, file=poster)
+        await status_msg.delete()
+    else:
+        await status_msg.edit(text)
+
 @client.on(events.NewMessage(pattern=r'/download (\w+)'))
 async def on_download(event):
     chat_id = event.chat_id
@@ -338,7 +375,7 @@ async def auto_mode_loop():
             continue
             
         try:
-            interval = 5 if is_initial_run else 15 # Check every 15 mins after first run
+            interval = 5 if is_initial_run else 120 # Check every 15 mins after first run
             logger.info(f"🔍 Scanning for new dramas (Next scan in {interval}m)...")
             
             # --- SOURCE 1: Trending ---
@@ -448,7 +485,9 @@ async def auto_mode_loop():
                     break
                 
                 # Prevent hitting API/Telegram rate limits too hard
-                await asyncio.sleep(10)
+                # Cooldown 30 minutes after processing
+                logger.info("💤 Auto-mode cooling down for 30 minutes...")
+                await asyncio.sleep(30 * 60)
             
             if new_found == 0:
                 logger.info("😴 No new dramas found in this scan.")
